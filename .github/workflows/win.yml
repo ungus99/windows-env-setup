@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       customUsername:
-        description: 'Username Akses (Default: adminuser)'
+        description: 'Username Akses (Default: UKI_PC)'
         required: false
-        default: 'adminuser'
+        default: 'UKI_PC'
 
 concurrency:
   group: direct-windows-setup-cfsasya
@@ -54,7 +54,7 @@ jobs:
       - name: Konfigurasi User & Aktifkan Layanan Remote
         shell: pwsh
         env:
-          WIN_USER: ${{ github.event.inputs.customUsername || 'adminuser' }}
+          WIN_USER: ${{ github.event.inputs.customUsername || 'UKI_PC' }}
         run: |
           $securePassword = ConvertTo-SecureString $env:RDP_PASSWORD -AsPlainText -Force
           New-LocalUser -Name $env:WIN_USER -Password $securePassword -FullName $env:WIN_USER -PasswordNeverExpires -ErrorAction Stop
@@ -100,7 +100,7 @@ jobs:
       - name: Generate Master XML Config FileZilla (Full Settings Asli)
         shell: pwsh
         env:
-          WIN_USER: ${{ github.event.inputs.customUsername || 'adminuser' }}
+          WIN_USER: ${{ github.event.inputs.customUsername || 'UKI_PC' }}
         run: |
           $fzXml = @'
           <?xml version="1.0"?>
@@ -306,7 +306,7 @@ jobs:
       - name: Install Tailscale, Kirim ke Sheets & Pantau Sisa Waktu
         shell: pwsh
         env:
-          WIN_USER: ${{ github.event.inputs.customUsername || 'adminuser' }}
+          WIN_USER: ${{ github.event.inputs.customUsername || 'UKI_PC' }}
           GS_WEBHOOK_URL: ${{ secrets.GS_WEBHOOK_URL }}
           GS_SECRET: ${{ secrets.GS_SECRET }}
           GH_TOKEN: ${{ github.token }}
@@ -430,7 +430,7 @@ jobs:
         shell: pwsh
         env:
           GH_PAT: ${{ secrets.GH_PAT }}
-          WIN_USER: ${{ github.event.inputs.customUsername || 'adminuser' }}
+          WIN_USER: ${{ github.event.inputs.customUsername || 'UKI_PC' }}
         run: |
           if ([string]::IsNullOrWhiteSpace($env:GH_PAT)) {
             Write-Warning "Secret GH_PAT masih kosong! Auto-restart tidak bisa jalan. Tambahkan PAT di Settings -> Secrets -> Actions dengan nama GH_PAT."
