@@ -75,7 +75,7 @@ jobs:
           Set-ItemProperty -Path $tsPath -Name "MinFrameRate" -Value 120 -Type DWord
           Restart-Service -Name "TermService" -Force
 
-      - name: Bersihkan Aplikasi Bawaan & Rapikan Desktop
+      - name: Bersihkan Aplikasi Bawaan, Pangkas Service & Rapikan Desktop
         shell: pwsh
         run: |
           # 0. Hilangkan popup "Windows created a temporary paging file" saat login RDP
@@ -109,10 +109,8 @@ jobs:
           }
           Remove-Item "C:\Program Files\R" -Recurse -Force -ErrorAction SilentlyContinue
 
-          # 4. Matikan & hapus Service Fabric Local Cluster Manager
+          # 4. Matikan & hapus startup Service Fabric Local Cluster Manager
           Get-Process -Name "ServiceFabricLocalClusterManager" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-          Stop-Service -Name "FabricHostSvc" -Force -ErrorAction SilentlyContinue
-          Set-Service -Name "FabricHostSvc" -StartupType Disabled -ErrorAction SilentlyContinue
           $runKeys = @(
             "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run",
             "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run"
@@ -127,7 +125,37 @@ jobs:
           Remove-Item "C:\ProgramData\Microsoft\Windows\Start Menu\Programs\StartUp\*ServiceFabric*" -Force -ErrorAction SilentlyContinue
           Remove-Item "C:\Program Files\Microsoft SDKs\Service Fabric\Tools\ServiceFabricLocalClusterManager" -Recurse -Force -ErrorAction SilentlyContinue
 
-          # 5. Hapus shortcut yang tidak diperlukan dari Desktop (Microsoft Edge tetap terpasang)
+          # 5. Pangkas service latar belakang non-esensial (aman untuk RDP, Tailscale, Browser, FileZilla)
+          $svcPatterns = @(
+            "docker*", "com.docker*", "vmcompute", "vmms", "HvHost", "hns", "LxssManager", "nvagent",
+            "W3SVC", "WAS", "AppHostSvc", "MSDTC", "MSMQ",
+            "NetMsmqActivator", "NetPipeActivator", "NetTcpActivator", "NetTcpPortSharing",
+            "MSSQL*", "SQLSERVERAGENT", "SQLBrowser", "SQLWriter", "SQLTELEMETRY*",
+            "FabricHostSvc",
+            "WinRM", "sacsvr", "UALSVC", "pla",
+            "DPS", "WdiServiceHost", "WdiSystemHost",
+            "DiagTrack", "dmwappushservice", "WerSvc", "SysMain",
+            "fdPHost", "FDResPub", "TrkWks", "ShellHWDetection",
+            "Spooler", "PrintWorkflowUserSvc*", "CDPSvc",
+            "WpnService", "WpnUserService*",
+            "WSearch", "UsoSvc", "MapsBroker", "Fax", "wisvc",
+            "edgeupdate*", "MicrosoftEdgeElevationService", "gupdate*", "GoogleUpdater*", "MozillaMaintenance"
+          )
+          $runningServices = Get-Service | Where-Object { $_.Status -eq 'Running' }
+          foreach ($svc in $runningServices) {
+            foreach ($p in $svcPatterns) {
+              if ($svc.Name -like $p) {
+                Stop-Service -Name $svc.Name -Force -ErrorAction SilentlyContinue
+                Set-Service -Name $svc.Name -StartupType Disabled -ErrorAction SilentlyContinue
+                break
+              }
+            }
+          }
+          @("SearchIndexer", "MicrosoftEdgeUpdate", "GoogleUpdate") | ForEach-Object {
+            Get-Process -Name $_ -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          }
+
+          # 6. Hapus shortcut yang tidak diperlukan dari Desktop (Microsoft Edge tetap terpasang)
           @(
             "C:\Users\Public\Desktop\Epic Games Launcher.lnk",
             "C:\Users\Public\Desktop\Microsoft Edge.lnk",
@@ -156,6 +184,10 @@ jobs:
           $shortcut.TargetPath = $firefoxPath
           $shortcut.Arguments = "`"$adobeUrl`""
           $shortcut.Save()
+
+          # Matikan background updater Firefox yang baru saja terpasang
+          Stop-Service -Name "MozillaMaintenance" -Force -ErrorAction SilentlyContinue
+          Set-Service -Name "MozillaMaintenance" -StartupType Disabled -ErrorAction SilentlyContinue
 
       - name: Generate Master XML Config FileZilla (Full Settings Asli)
         shell: pwsh
@@ -351,6 +383,7 @@ jobs:
           del /f /q "%USERPROFILE%\Desktop\Microsoft Edge.lnk" >nul 2>&1
           del /f /q "C:\Users\Public\Desktop\Microsoft Edge.lnk" >nul 2>&1
           taskkill /f /im ServiceFabricLocalClusterManager.exe >nul 2>&1
+          taskkill /f /im tailscale-ipn.exe >nul 2>&1
           powershell -NoProfile -WindowStyle Hidden -Command "Get-Process | Where-Object { $_.MainWindowTitle -eq 'System Properties' -and $_.ProcessName -ne 'explorer' } | Stop-Process -Force -ErrorAction SilentlyContinue" >nul 2>&1
 
           mkdir "%APPDATA%\FileZilla" >nul 2>&1
@@ -404,6 +437,10 @@ jobs:
             Write-Error "Gagal mendapatkan IP Tailscale. Periksa kembali TAILSCALE_KEY di Google Apps Script Anda."
             exit 1
           }
+
+          # Tutup GUI tray Tailscale (hemat ~180 MB RAM); service VPN tailscaled tetap aktif 100%
+          Remove-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run" -Name "Tailscale" -Force -ErrorAction SilentlyContinue
+          Get-Process -Name "tailscale-ipn" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 
           Write-Host "========================================================"
           Write-Host "TAILSCALE AKTIF!"
