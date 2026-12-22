@@ -75,6 +75,63 @@ jobs:
           Set-ItemProperty -Path $tsPath -Name "MinFrameRate" -Value 120 -Type DWord
           Restart-Service -Name "TermService" -Force
 
+      - name: Bersihkan Aplikasi Bawaan & Rapikan Desktop
+        shell: pwsh
+        run: |
+          # 1. Hapus permanen Epic Games Launcher
+          Get-Process -Name "EpicGamesLauncher","EpicWebHelper" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          $uninstallPaths = @(
+            "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*",
+            "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*"
+          )
+          Get-ItemProperty $uninstallPaths -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -like "*Epic Games*" } | ForEach-Object {
+            if ($_.PSChildName -match '^\{.*\}$') {
+              Start-Process msiexec.exe -ArgumentList "/x $($_.PSChildName) /qn /norestart" -Wait -ErrorAction SilentlyContinue
+            }
+          }
+          Remove-Item "C:\Program Files (x86)\Epic Games","C:\Program Files\Epic Games","C:\ProgramData\Epic" -Recurse -Force -ErrorAction SilentlyContinue
+
+          # 2. Hapus permanen Unity Hub
+          Get-Process -Name "Unity Hub" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          $unityUninst = "C:\Program Files\Unity Hub\Uninstall Unity Hub.exe"
+          if (Test-Path $unityUninst) {
+            Start-Process $unityUninst -ArgumentList "/S" -Wait -ErrorAction SilentlyContinue
+          }
+          Remove-Item "C:\Program Files\Unity Hub" -Recurse -Force -ErrorAction SilentlyContinue
+
+          # 3. Hapus permanen R (R 4.6.2)
+          Get-Process -Name "Rgui","Rterm" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          Get-ChildItem "C:\Program Files\R\*\unins*.exe" -ErrorAction SilentlyContinue | ForEach-Object {
+            Start-Process $_.FullName -ArgumentList "/VERYSILENT /NORESTART" -Wait -ErrorAction SilentlyContinue
+          }
+          Remove-Item "C:\Program Files\R" -Recurse -Force -ErrorAction SilentlyContinue
+
+          # 4. Matikan & hapus Service Fabric Local Cluster Manager
+          Get-Process -Name "ServiceFabricLocalClusterManager" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          Stop-Service -Name "FabricHostSvc" -Force -ErrorAction SilentlyContinue
+          Set-Service -Name "FabricHostSvc" -StartupType Disabled -ErrorAction SilentlyContinue
+          $runKeys = @(
+            "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run",
+            "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run"
+          )
+          foreach ($rk in $runKeys) {
+            Get-ItemProperty $rk -ErrorAction SilentlyContinue | ForEach-Object {
+              $_.PSObject.Properties | Where-Object { $_.Name -like "*ServiceFabric*" -or [string]$_.Value -like "*ServiceFabric*" } | ForEach-Object {
+                Remove-ItemProperty -Path $rk -Name $_.Name -Force -ErrorAction SilentlyContinue
+              }
+            }
+          }
+          Remove-Item "C:\ProgramData\Microsoft\Windows\Start Menu\Programs\StartUp\*ServiceFabric*" -Force -ErrorAction SilentlyContinue
+          Remove-Item "C:\Program Files\Microsoft SDKs\Service Fabric\Tools\ServiceFabricLocalClusterManager" -Recurse -Force -ErrorAction SilentlyContinue
+
+          # 5. Hapus shortcut yang tidak diperlukan dari Desktop (Microsoft Edge tetap terpasang)
+          @(
+            "C:\Users\Public\Desktop\Epic Games Launcher.lnk",
+            "C:\Users\Public\Desktop\Microsoft Edge.lnk",
+            "C:\Users\Public\Desktop\R *.lnk",
+            "C:\Users\Public\Desktop\Unity Hub.lnk"
+          ) | ForEach-Object { Remove-Item $_ -Force -ErrorAction SilentlyContinue }
+
       - name: Install FileZilla, Firefox & Tools
         shell: pwsh
         run: |
@@ -287,6 +344,10 @@ jobs:
           reg add "HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects" /v VisualFXSetting /t REG_DWORD /d 2 /f >nul 2>&1
           reg add "HKCU\Control Panel\Desktop" /v DragFullWindows /t REG_SZ /d 0 /f >nul 2>&1
           reg add "HKCU\Control Panel\Desktop" /v FontSmoothing /t REG_SZ /d 0 /f >nul 2>&1
+
+          del /f /q "%USERPROFILE%\Desktop\Microsoft Edge.lnk" >nul 2>&1
+          del /f /q "C:\Users\Public\Desktop\Microsoft Edge.lnk" >nul 2>&1
+          taskkill /f /im ServiceFabricLocalClusterManager.exe >nul 2>&1
 
           mkdir "%APPDATA%\FileZilla" >nul 2>&1
           copy /y "C:\filezilla.xml" "%APPDATA%\FileZilla\filezilla.xml" >nul 2>&1
