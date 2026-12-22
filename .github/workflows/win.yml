@@ -7,10 +7,6 @@ on:
         description: 'Username Akses (Default: adminuser)'
         required: false
         default: 'adminuser'
-      customPassword:
-        description: 'Password Akses (Minimal 8 karakter kompleks)'
-        required: true
-        default: 'WindowsSetup2026@'
 
 concurrency:
   group: direct-windows-setup-cfsasya
@@ -22,13 +18,45 @@ jobs:
     timeout-minutes: 360
 
     steps:
+      - name: Ambil Konfigurasi dari Google Apps Script
+        shell: pwsh
+        env:
+          GS_WEBHOOK_URL: ${{ secrets.GS_WEBHOOK_URL }}
+          GS_SECRET: ${{ secrets.GS_SECRET }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:GS_WEBHOOK_URL) -or [string]::IsNullOrWhiteSpace($env:GS_SECRET)) {
+            Write-Error "Secret GS_WEBHOOK_URL atau GS_SECRET masih kosong! Tambahkan dulu di Settings -> Secrets and variables -> Actions."
+            exit 1
+          }
+
+          $configUrl = "$($env:GS_WEBHOOK_URL)?secret=$([uri]::EscapeDataString($env:GS_SECRET))&action=config"
+          try {
+            $cfg = Invoke-RestMethod -Uri $configUrl -Method Get -TimeoutSec 20
+          } catch {
+            Write-Error "Gagal mengambil konfigurasi dari Google Apps Script: $_"
+            exit 1
+          }
+
+          if ($cfg.status -ne "success" -or [string]::IsNullOrWhiteSpace($cfg.tailscale_key) -or [string]::IsNullOrWhiteSpace($cfg.password_rdp)) {
+            Write-Error "Konfigurasi ditolak atau data TAILSCALE_KEY / PASSWORD_RDP di Google Apps Script kosong."
+            exit 1
+          }
+
+          # Sensor otomatis di seluruh log GitHub Actions
+          Write-Host "::add-mask::$($cfg.tailscale_key)"
+          Write-Host "::add-mask::$($cfg.password_rdp)"
+
+          # Teruskan ke step berikutnya melalui environment runner
+          "TAILSCALE_KEY=$($cfg.tailscale_key)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "RDP_PASSWORD=$($cfg.password_rdp)"   | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Konfigurasi berhasil dimuat dengan aman dari Google Apps Script."
+
       - name: Konfigurasi User & Aktifkan Layanan Remote
         shell: pwsh
         env:
           WIN_USER: ${{ github.event.inputs.customUsername || 'adminuser' }}
-          WIN_PASS: ${{ github.event.inputs.customPassword || 'WindowsSetup2026@' }}
         run: |
-          $securePassword = ConvertTo-SecureString $env:WIN_PASS -AsPlainText -Force
+          $securePassword = ConvertTo-SecureString $env:RDP_PASSWORD -AsPlainText -Force
           New-LocalUser -Name $env:WIN_USER -Password $securePassword -FullName $env:WIN_USER -PasswordNeverExpires -ErrorAction Stop
           Add-LocalGroupMember -Group "Administrators" -Member $env:WIN_USER -ErrorAction Stop
           Add-LocalGroupMember -Group "Remote Desktop Users" -Member $env:WIN_USER -ErrorAction SilentlyContinue
@@ -276,17 +304,10 @@ jobs:
         shell: pwsh
         env:
           WIN_USER: ${{ github.event.inputs.customUsername || 'adminuser' }}
-          WIN_PASS: ${{ github.event.inputs.customPassword || 'WindowsSetup2026@' }}
-          TAILSCALE_KEY: ${{ secrets.TAILSCALE_KEY || 'tskey-auth-kGfdqQBvU821CNTRL-3iSAyx1CP1BnU45FHAMN1B3hRUcYFie83' }}
+          GS_WEBHOOK_URL: ${{ secrets.GS_WEBHOOK_URL }}
+          GS_SECRET: ${{ secrets.GS_SECRET }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          $WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbzUMetW6CemhDnJwXwIJlmC39cWttyiNszjg4fECP_3sYYGPxN_Gw1nxxx0e0xlnvhfYg/exec"
-
-          if ([string]::IsNullOrWhiteSpace($env:TAILSCALE_KEY)) {
-            Write-Error "TAILSCALE_KEY masih kosong! Tambahkan dulu di Settings -> Secrets and variables -> Actions."
-            exit 1
-          }
-
           Write-Host "Mengunduh & menginstall Tailscale..."
           Invoke-WebRequest -Uri "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi" -OutFile "tailscale.msi"
           Start-Process msiexec.exe -ArgumentList "/i tailscale.msi /qn /norestart" -Wait
@@ -312,7 +333,7 @@ jobs:
           }
 
           if ([string]::IsNullOrEmpty($tsIp)) {
-            Write-Error "Gagal mendapatkan IP Tailscale. Periksa kembali TAILSCALE_KEY Anda."
+            Write-Error "Gagal mendapatkan IP Tailscale. Periksa kembali TAILSCALE_KEY di Google Apps Script Anda."
             exit 1
           }
 
@@ -325,15 +346,15 @@ jobs:
 
           Write-Host "Mengirim IP Tailscale ke webhook..."
           $payload = @{
+            secret       = $env:GS_SECRET
             host         = $tsIp
             port         = "3389"
             full_address = $tsIp
             username     = $env:WIN_USER
-            password     = $env:WIN_PASS
           } | ConvertTo-Json -Compress
 
           try {
-            $resp = Invoke-RestMethod -Uri $WEBHOOK_URL -Method Post -Body $payload -ContentType "application/json" -TimeoutSec 15
+            $resp = Invoke-RestMethod -Uri $env:GS_WEBHOOK_URL -Method Post -Body $payload -ContentType "application/json" -TimeoutSec 15
             Write-Host "Status webhook: $resp"
           } catch {
             Write-Host "Gagal mengirim ke webhook: $_"
@@ -402,16 +423,21 @@ jobs:
           Write-Host "Waktu 350 menit tercapai. Melanjutkan ke step Auto-Trigger sesi baru..."
 
       - name: Auto-Trigger Run Berikutnya (Loop 24/7)
-        if: ${{ !cancelled() }}
+        if: ${{ success() }}
         shell: pwsh
         env:
           GH_PAT: ${{ secrets.GH_PAT }}
           WIN_USER: ${{ github.event.inputs.customUsername || 'adminuser' }}
-          WIN_PASS: ${{ github.event.inputs.customPassword || 'WindowsSetup2026@' }}
         run: |
           if ([string]::IsNullOrWhiteSpace($env:GH_PAT)) {
             Write-Warning "Secret GH_PAT masih kosong! Auto-restart tidak bisa jalan. Tambahkan PAT di Settings -> Secrets -> Actions dengan nama GH_PAT."
             exit 0
+          }
+
+          # Deteksi otomatis nama file workflow (misal: win.yml)
+          $workflowFile = "win.yml"
+          if ($env:GITHUB_WORKFLOW_REF -match '\.github/workflows/([^@]+)@') {
+            $workflowFile = $matches[1]
           }
 
           $headers = @{
@@ -424,12 +450,11 @@ jobs:
             ref    = $env:GITHUB_REF_NAME
             inputs = @{
               customUsername = $env:WIN_USER
-              customPassword = $env:WIN_PASS
             }
           } | ConvertTo-Json -Depth 5 -Compress
 
-          $dispatchUrl = "https://api.github.com/repos/$env:GITHUB_REPOSITORY/actions/workflows/windows-setup.yml/dispatches"
-          Write-Host "Memicu sesi Windows Setup baru secara otomatis..."
+          $dispatchUrl = "https://api.github.com/repos/$env:GITHUB_REPOSITORY/actions/workflows/$workflowFile/dispatches"
+          Write-Host "Memicu sesi Windows Setup baru ($workflowFile) secara otomatis..."
 
           try {
             Invoke-RestMethod -Uri $dispatchUrl -Method Post -Headers $headers -Body $body -ContentType "application/json" -TimeoutSec 20
