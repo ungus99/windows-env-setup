@@ -78,6 +78,9 @@ jobs:
       - name: Bersihkan Aplikasi Bawaan & Rapikan Desktop
         shell: pwsh
         run: |
+          # 0. Hilangkan popup "Windows created a temporary paging file" saat login RDP
+          Remove-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management" -Name "TempPageFile" -Force -ErrorAction SilentlyContinue
+
           # 1. Hapus permanen Epic Games Launcher
           Get-Process -Name "EpicGamesLauncher","EpicWebHelper" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
           $uninstallPaths = @(
@@ -348,6 +351,7 @@ jobs:
           del /f /q "%USERPROFILE%\Desktop\Microsoft Edge.lnk" >nul 2>&1
           del /f /q "C:\Users\Public\Desktop\Microsoft Edge.lnk" >nul 2>&1
           taskkill /f /im ServiceFabricLocalClusterManager.exe >nul 2>&1
+          powershell -NoProfile -WindowStyle Hidden -Command "Get-Process | Where-Object { $_.MainWindowTitle -eq 'System Properties' -and $_.ProcessName -ne 'explorer' } | Stop-Process -Force -ErrorAction SilentlyContinue" >nul 2>&1
 
           mkdir "%APPDATA%\FileZilla" >nul 2>&1
           copy /y "C:\filezilla.xml" "%APPDATA%\FileZilla\filezilla.xml" >nul 2>&1
