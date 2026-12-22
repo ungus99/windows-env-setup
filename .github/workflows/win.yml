@@ -66,7 +66,7 @@ jobs:
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "UserAuthentication" -Value 1
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "SecurityLayer" -Value 2
 
-      - name: Optimize Registry 4K
+      - name: Optimize Registry 4K & Power Plan
         shell: pwsh
         run: |
           $tsPath = "HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services"
@@ -75,7 +75,10 @@ jobs:
           Set-ItemProperty -Path $tsPath -Name "MinFrameRate" -Value 120 -Type DWord
           Restart-Service -Name "TermService" -Force
 
-      - name: Bersihkan Aplikasi Bawaan, Pangkas Service & Rapikan Desktop
+          # Aktifkan High Performance Power Plan (aman tanpa mematikan CPU IDLE)
+          powercfg /setactive 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c 2>$null
+
+      - name: Bersihkan Aplikasi Bawaan, Deep Clean Service & Rapikan Desktop
         shell: pwsh
         run: |
           # 0. Hilangkan popup "Windows created a temporary paging file" saat login RDP
@@ -125,37 +128,54 @@ jobs:
           Remove-Item "C:\ProgramData\Microsoft\Windows\Start Menu\Programs\StartUp\*ServiceFabric*" -Force -ErrorAction SilentlyContinue
           Remove-Item "C:\Program Files\Microsoft SDKs\Service Fabric\Tools\ServiceFabricLocalClusterManager" -Recurse -Force -ErrorAction SilentlyContinue
 
-          # 5. Pangkas service latar belakang non-esensial (aman untuk RDP, Tailscale, Browser, FileZilla)
+          # 5. Deep Clean service non-esensial (teruji aman untuk RDP, Tailscale, Browser, FileZilla, AutoDownloader)
           $svcPatterns = @(
+            # Container / Hyper-V / WSL / Virtualisasi
             "docker*", "com.docker*", "vmcompute", "vmms", "HvHost", "hns", "LxssManager", "nvagent",
+            # IIS / WCF / MSMQ / Database / Service Fabric
             "W3SVC", "WAS", "AppHostSvc", "MSDTC", "MSMQ",
             "NetMsmqActivator", "NetPipeActivator", "NetTcpActivator", "NetTcpPortSharing",
             "MSSQL*", "SQLSERVERAGENT", "SQLBrowser", "SQLWriter", "SQLTELEMETRY*",
             "FabricHostSvc",
+            # Server Admin / Diagnostik / Telemetry / Logging
             "WinRM", "sacsvr", "UALSVC", "pla",
             "DPS", "WdiServiceHost", "WdiSystemHost",
             "DiagTrack", "dmwappushservice", "WerSvc", "SysMain",
+            # Sharing / IPsec / Discovery / Printer / Push Notification / Store / Disk
+            "LanmanServer", "lmhosts", "IKEEXT", "PolicyAgent",
             "fdPHost", "FDResPub", "TrkWks", "ShellHWDetection",
             "Spooler", "PrintWorkflowUserSvc*", "CDPSvc",
             "WpnService", "WpnUserService*",
+            "AppReadiness", "AppXSvc", "CertPropSvc", "DeviceInstall",
+            "LicenseManager", "TrustedInstaller", "vds",
             "WSearch", "UsoSvc", "MapsBroker", "Fax", "wisvc",
+            # Background Auto-Updater
             "edgeupdate*", "MicrosoftEdgeElevationService", "gupdate*", "GoogleUpdater*", "MozillaMaintenance"
           )
           $runningServices = Get-Service | Where-Object { $_.Status -eq 'Running' }
           foreach ($svc in $runningServices) {
             foreach ($p in $svcPatterns) {
               if ($svc.Name -like $p) {
-                Stop-Service -Name $svc.Name -Force -ErrorAction SilentlyContinue
+                Stop-Service -Name $svc.Name -Force -WarningAction SilentlyContinue -ErrorAction SilentlyContinue
                 Set-Service -Name $svc.Name -StartupType Disabled -ErrorAction SilentlyContinue
                 break
               }
             }
           }
-          @("SearchIndexer", "MicrosoftEdgeUpdate", "GoogleUpdate") | ForEach-Object {
+
+          # 6. Matikan proses latar belakang non-esensial & GUI UWP di sesi Runner
+          @("SearchIndexer", "MicrosoftEdgeUpdate", "GoogleUpdate", "TabTip", "TabTip32", "AzureArcSysTray", "TiWorker", "OpenWith") | ForEach-Object {
             Get-Process -Name $_ -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
           }
+          $runnerSid = (Get-Process -Name "Runner.Worker" -ErrorAction SilentlyContinue | Select-Object -First 1).SessionId
+          if ($null -ne $runnerSid) {
+            $guiBloat = @("SearchApp", "StartMenuExperienceHost", "ShellExperienceHost", "TextInputHost")
+            Get-Process | Where-Object { $_.SessionId -eq $runnerSid -and $guiBloat -contains $_.Name } | ForEach-Object {
+              Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
+            }
+          }
 
-          # 6. Hapus shortcut yang tidak diperlukan dari Desktop (Microsoft Edge tetap terpasang)
+          # 7. Hapus shortcut yang tidak diperlukan dari Desktop (Microsoft Edge tetap terpasang)
           @(
             "C:\Users\Public\Desktop\Epic Games Launcher.lnk",
             "C:\Users\Public\Desktop\Microsoft Edge.lnk",
@@ -382,9 +402,16 @@ jobs:
 
           del /f /q "%USERPROFILE%\Desktop\Microsoft Edge.lnk" >nul 2>&1
           del /f /q "C:\Users\Public\Desktop\Microsoft Edge.lnk" >nul 2>&1
+
           taskkill /f /im ServiceFabricLocalClusterManager.exe >nul 2>&1
           taskkill /f /im tailscale-ipn.exe >nul 2>&1
-          powershell -NoProfile -WindowStyle Hidden -Command "Get-Process | Where-Object { $_.MainWindowTitle -eq 'System Properties' -and $_.ProcessName -ne 'explorer' } | Stop-Process -Force -ErrorAction SilentlyContinue" >nul 2>&1
+          taskkill /f /im TabTip.exe >nul 2>&1
+          taskkill /f /im TabTip32.exe >nul 2>&1
+          taskkill /f /im AzureArcSysTray.exe >nul 2>&1
+          taskkill /f /im TiWorker.exe >nul 2>&1
+          taskkill /f /im OpenWith.exe >nul 2>&1
+
+          powershell -NoProfile -WindowStyle Hidden -Command "Get-Service 'WpnUserService*','PrintWorkflowUserSvc*' -EA 0 | Stop-Service -Force -EA 0; Get-Process | Where-Object { $_.MainWindowTitle -eq 'System Properties' -and $_.ProcessName -ne 'explorer' } | Stop-Process -Force -EA 0; $rs=(Get-Process Runner.Worker -EA 0 | Select -First 1).SessionId; if ($null -ne $rs) { Get-Process | Where-Object { $_.SessionId -eq $rs -and @('SearchApp','StartMenuExperienceHost','ShellExperienceHost','TextInputHost') -contains $_.Name } | Stop-Process -Force -EA 0 }" >nul 2>&1
 
           mkdir "%APPDATA%\FileZilla" >nul 2>&1
           copy /y "C:\filezilla.xml" "%APPDATA%\FileZilla\filezilla.xml" >nul 2>&1
