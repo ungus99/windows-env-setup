@@ -186,17 +186,27 @@ jobs:
           Add-LocalGroupMember -Group "Administrators" -Member $winUser -ErrorAction SilentlyContinue
           Add-LocalGroupMember -Group "Remote Desktop Users" -Member $winUser -ErrorAction SilentlyContinue
 
-          # 2. Aktifkan Remote Desktop & Optimasi 4K
+          # 2. Aktifkan Semua Service RDP (TermService, SessionEnv, UmRdpService) & Firewall
+          @("TermService", "SessionEnv", "UmRdpService") | ForEach-Object {
+            Set-Service -Name $_ -StartupType Automatic -ErrorAction SilentlyContinue
+            Start-Service -Name $_ -ErrorAction SilentlyContinue
+          }
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0
           Enable-NetFirewallRule -DisplayGroup "Remote Desktop" -ErrorAction SilentlyContinue
           netsh advfirewall firewall set rule group="remote desktop" new enable=Yes | Out-Null
+          netsh advfirewall firewall add rule name="RDP-TCP-3389" dir=in action=allow protocol=TCP localport=3389 | Out-Null
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "UserAuthentication" -Value 1
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "SecurityLayer" -Value 2
 
+          # Fix khusus Windows 10 di QEMU/KVM agar RDP tidak freeze di "Configuring remote session":
+          # - fEnableWddmDriver = 0 (matikan WDDM RDP yang sering bikin hang tanpa GPU fisik)
+          # - SelectTransport = 1 (paksa TCP 3389 saja sesuai port-forward QEMU)
           $tsPath = "HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services"
           if (!(Test-Path $tsPath)) { New-Item -Path $tsPath -Force | Out-Null }
-          Set-ItemProperty -Path $tsPath -Name "fEnableVirtualizedGraphics" -Value 1 -Type DWord
-          Set-ItemProperty -Path $tsPath -Name "MinFrameRate" -Value 120 -Type DWord
+          Set-ItemProperty -Path $tsPath -Name "fEnableWddmDriver" -Value 0 -Type DWord
+          Set-ItemProperty -Path $tsPath -Name "SelectTransport" -Value 1 -Type DWord
+          Remove-ItemProperty -Path $tsPath -Name "fEnableVirtualizedGraphics" -ErrorAction SilentlyContinue
+          Remove-ItemProperty -Path $tsPath -Name "MinFrameRate" -ErrorAction SilentlyContinue
           Restart-Service -Name "TermService" -Force -ErrorAction SilentlyContinue
 
           # 3. Matikan Hibernasi (Hemat 4-6 GB langsung!) & Power Plan High Performance
