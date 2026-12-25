@@ -7,6 +7,14 @@ on:
         description: 'Nama file master image di Hugging Face'
         required: true
         default: 'kernelos10.qcow2.zst'
+      c_size_gb:
+        description: 'Kapasitas virtual Drive C: (GB) - Default 80'
+        required: false
+        default: '80'
+      d_size_gb:
+        description: 'Kapasitas virtual Drive D: Temporary Storage (GB) - Default 100'
+        required: false
+        default: '100'
       customUsername:
         description: 'Username RDP untuk laporan ke Google Sheets (Default: UKI_PC)'
         required: false
@@ -34,10 +42,12 @@ jobs:
             /usr/local/lib/android \
             /opt/ghc \
             /opt/hostedtoolcache/CodeQL \
-            /usr/share/swift
-          df -h /
+            /usr/share/swift \
+            /usr/local/share/boost
+          echo "=== Kapasitas Disk Host Runner (/ dan /mnt) ==="
+          df -h / /mnt 2>/dev/null || df -h /
 
-      - name: 2. Cek KVM & Install QEMU, Zstd, Hugging Face
+      - name: 2. Cek KVM & Install QEMU, noVNC, Zstd, NTFS Tools, Hugging Face
         run: |
           if [ ! -e /dev/kvm ]; then
             echo "::error::/dev/kvm tidak tersedia di runner ini!"
@@ -46,7 +56,9 @@ jobs:
           sudo chmod 666 /dev/kvm
 
           sudo apt-get update -qq
-          sudo apt-get install -y -qq qemu-system-x86 novnc websockify zstd curl jq python3-pip
+          sudo apt-get install -y -qq \
+            qemu-system-x86 qemu-utils novnc websockify \
+            zstd curl jq python3-pip parted ntfs-3g
 
           pip3 install --break-system-packages -q -U huggingface_hub hf_transfer 2>/dev/null \
             || pip3 install -q -U huggingface_hub hf_transfer
@@ -105,11 +117,13 @@ jobs:
           echo "TS_IP=$TS_IP" >> "$GITHUB_ENV"
           echo "Tailscale aktif di IP: $TS_IP"
 
-      - name: 5. Download & Ekstrak Master Image KernelOS 10
+      - name: '5. Download Image, Perbesar Drive C & Buat Drive D (Temporary Storage)'
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           HF_REPO: ${{ secrets.HF_REPO }}
           IMAGE_FILENAME: ${{ github.event.inputs.image_filename }}
+          C_SIZE_GB: ${{ github.event.inputs.c_size_gb || '80' }}
+          D_SIZE_GB: ${{ github.event.inputs.d_size_gb || '100' }}
           HF_HUB_ENABLE_HF_TRANSFER: '1'
         run: |
           if [ -z "$HF_TOKEN" ] || [ -z "$HF_REPO" ]; then
@@ -133,7 +147,64 @@ jobs:
 
           echo "Mengekstrak image..."
           zstd -d -T0 --rm "/work/${IMAGE_FILENAME}" -o /work/kernelos10.qcow2
-          ls -lh /work/kernelos10.qcow2
+
+          echo "Mengonversi ke format raw sparse (lebih cepat & mudah diperbesar)..."
+          qemu-img convert -f qcow2 -O raw /work/kernelos10.qcow2 /work/kernelos10.img
+          rm -f /work/kernelos10.qcow2
+
+          # === PERBESAR DRIVE C: OTOMATIS ===
+          if [ "${C_SIZE_GB}" -gt 40 ] 2>/dev/null; then
+            echo "Memperbesar virtual Drive C: menjadi ${C_SIZE_GB} GB..."
+            truncate -s "${C_SIZE_GB}G" /work/kernelos10.img
+
+            LOOP_C=$(sudo losetup --find --show -P /work/kernelos10.img)
+            sleep 1
+
+            # Cari partisi NTFS terbesar (>10 GB) dan pastikan itu partisi terakhir
+            LAST_DEV=$(lsblk -lnpo NAME "$LOOP_C" | tail -n 1)
+            BIG_NTFS=$(lsblk -lnpo NAME,FSTYPE,SIZE -b "$LOOP_C" | awk '$2=="ntfs" && $3 > 10000000000 {p=$1} END {print p}')
+
+            if [ -n "$BIG_NTFS" ] && [ "$BIG_NTFS" = "$LAST_DEV" ]; then
+              PNUM=${BIG_NTFS##*p}
+              echo "Memperluas partisi ${BIG_NTFS} (partisi #${PNUM}) ke 100%..."
+              sudo parted -s "$LOOP_C" resizepart "$PNUM" 100%
+              sudo partprobe "$LOOP_C" || true
+              sleep 1
+              echo y | sudo ntfsresize -f "$BIG_NTFS" || echo "Info: ntfsresize dilewati."
+              echo "Drive C: berhasil diperbesar ke ${C_SIZE_GB} GB!"
+            else
+              echo "Info: Partisi C: tidak berada di ujung disk, ukuran partisi dipertahankan."
+            fi
+
+            sudo losetup -d "$LOOP_C"
+          fi
+
+          # === BUAT DRIVE D: (TEMPORARY STORAGE) OTOMATIS ===
+          # Prioritaskan disk /mnt (SSD Temporary Storage Azure) jika ruang kosongnya >= 10 GB
+          D_DIR="/work"
+          if [ -d /mnt ]; then
+            MNT_FREE_GB=$(df -BG /mnt 2>/dev/null | awk 'NR==2 {gsub(/G/,"",$4); print $4}' || echo 0)
+            if [ "${MNT_FREE_GB:-0}" -ge 10 ] 2>/dev/null; then
+              D_DIR="/mnt"
+            fi
+          fi
+
+          D_IMG_PATH="${D_DIR}/data-d.img"
+          echo "Membuat Drive D: 'Temporary Storage' (${D_SIZE_GB} GB) di ${D_IMG_PATH}..."
+          sudo truncate -s "${D_SIZE_GB}G" "$D_IMG_PATH"
+          sudo chown "$USER:$USER" "$D_IMG_PATH"
+
+          LOOP_D=$(sudo losetup --find --show "$D_IMG_PATH")
+          sudo parted -s "$LOOP_D" mklabel msdos
+          sudo parted -s "$LOOP_D" mkpart primary ntfs 1MiB 100%
+          sudo partprobe "$LOOP_D" || true
+          sleep 1
+          sudo mkfs.ntfs -Q -L "Temporary Storage" "${LOOP_D}p1"
+          sudo losetup -d "$LOOP_D"
+
+          echo "D_IMG_PATH=$D_IMG_PATH" >> "$GITHUB_ENV"
+          echo "=== Selesai Siapkan Storage C: (${C_SIZE_GB} GB) & D: (${D_SIZE_GB} GB) ==="
+          df -h / /mnt 2>/dev/null || df -h /
 
       - name: 6. Jalankan KernelOS 10, Kirim ke Sheets & Pantau Waktu
         env:
@@ -142,7 +213,7 @@ jobs:
           GS_SECRET: ${{ secrets.GS_SECRET }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          # Jalankan VM KernelOS 10 di belakang layar (12 GB RAM, 4 vCPU, KVM)
+          # Jalankan VM KernelOS 10 (12 GB RAM, 4 vCPU, KVM) dengan Drive C: + Drive D:
           # Forward port:
           # - 21118 : RustDesk Direct IP (utama untuk KernelOS 10)
           # - 3389  : Microsoft RDP (jika didukung OS)
@@ -160,8 +231,10 @@ jobs:
             -vga std \
             -usb -device usb-tablet \
             -vnc 127.0.0.1:0 \
-            -drive file=/work/kernelos10.qcow2,if=none,id=hd0,format=qcow2,discard=unmap,cache=writeback \
+            -drive file=/work/kernelos10.img,if=none,id=hd0,format=raw,discard=unmap,cache=writeback \
             -device ide-hd,drive=hd0,bus=ide.0 \
+            -drive file="${D_IMG_PATH}",if=none,id=hd1,format=raw,discard=unmap,cache=writeback \
+            -device ide-hd,drive=hd1,bus=ide.1 \
             -netdev user,id=net0,hostfwd=tcp::3389-:3389,hostfwd=tcp::21118-:21118 \
             -device e1000e,netdev=net0 &
           QEMU_PID=$!
@@ -175,7 +248,7 @@ jobs:
           fi
 
           echo "========================================================"
-          echo "KERNELOS 10 AKTIF!"
+          echo "KERNELOS 10 AKTIF! (Drive C: + Drive D: Ready)"
           echo "IP Tailscale (RustDesk Direct IP) : $TS_IP"
           echo "Cadangan Browser (noVNC)          : http://${TS_IP}:6080/vnc.html"
           echo "Hostname                          : kernelos10-rdp"
@@ -186,7 +259,7 @@ jobs:
           PAYLOAD=$(jq -nc \
             --arg secret "$GS_SECRET" \
             --arg host "$TS_IP" \
-            --arg port "3389" \
+            --arg port "21118" \
             --arg full "$TS_IP" \
             --arg user "$WIN_USER" \
             '{secret:$secret, host:$host, port:$port, full_address:$full, username:$user}')
@@ -218,7 +291,6 @@ jobs:
           echo ""
 
           while true; do
-            # Kalau kamu mematikan Windows di dalam VM, hentikan loop otomatis
             if ! kill -0 "$QEMU_PID" 2>/dev/null; then
               echo "Windows di dalam VM dimatikan oleh pengguna. Mengakhiri sesi..."
               kill "$NOVNC_PID" 2>/dev/null || true
@@ -250,6 +322,8 @@ jobs:
         env:
           GH_PAT: ${{ secrets.GH_PAT }}
           IMAGE_FILENAME: ${{ github.event.inputs.image_filename }}
+          C_SIZE_GB: ${{ github.event.inputs.c_size_gb || '80' }}
+          D_SIZE_GB: ${{ github.event.inputs.d_size_gb || '100' }}
           WIN_USER: ${{ github.event.inputs.customUsername || 'UKI_PC' }}
         run: |
           if [ -z "$GH_PAT" ]; then
@@ -265,8 +339,10 @@ jobs:
           BODY=$(jq -nc \
             --arg ref "$GITHUB_REF_NAME" \
             --arg img "$IMAGE_FILENAME" \
+            --arg cgb "$C_SIZE_GB" \
+            --arg dgb "$D_SIZE_GB" \
             --arg user "$WIN_USER" \
-            '{ref:$ref, inputs:{image_filename:$img, customUsername:$user, auto_restart:"true"}}')
+            '{ref:$ref, inputs:{image_filename:$img, c_size_gb:$cgb, d_size_gb:$dgb, customUsername:$user, auto_restart:"true"}}')
 
           curl -fsSL --max-time 20 -X POST \
             -H "Authorization: Bearer $GH_PAT" \
