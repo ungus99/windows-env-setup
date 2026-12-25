@@ -1,0 +1,430 @@
+name: Build Master Image KernelOS 10 (Sekali Jalan)
+
+on:
+  workflow_dispatch:
+    inputs:
+      iso_filename:
+        description: 'Nama file ISO persis seperti di Hugging Face'
+        required: true
+        default: 'KernelOS10 22H2 AiOv1.3.2.iso'
+      output_filename:
+        description: 'Nama file hasil kompresi yang akan di-upload ke Hugging Face'
+        required: true
+        default: 'kernelos10.qcow2.zst'
+      disk_size_gb:
+        description: 'Kapasitas virtual hard disk Windows (GB)'
+        required: false
+        default: '40'
+      customUsername:
+        description: 'Username RDP di dalam KernelOS (Default: UKI_PC)'
+        required: false
+        default: 'UKI_PC'
+
+jobs:
+  build-image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: 1. Bebaskan Ruang Disk Runner Ubuntu
+        run: |
+          echo "=== Kapasitas Disk Sebelum Dibersihkan ==="
+          df -h /
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/share/swift \
+            /usr/local/share/boost
+          echo "=== Kapasitas Disk Setelah Dibersihkan ==="
+          df -h /
+
+      - name: 2. Cek KVM & Install QEMU, noVNC, Zstd, Hugging Face
+        run: |
+          if [ ! -e /dev/kvm ]; then
+            echo "::error::/dev/kvm tidak ditemukan di runner ini!"
+            exit 1
+          fi
+          sudo chmod 666 /dev/kvm
+
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            qemu-system-x86 qemu-utils novnc websockify \
+            zstd genisoimage curl jq unzip python3-pip
+
+          pip3 install --break-system-packages -q -U huggingface_hub hf_transfer 2>/dev/null \
+            || pip3 install -q -U huggingface_hub hf_transfer
+
+          sudo mkdir -p /work
+          sudo chown "$USER:$USER" /work
+
+      - name: 3. Ambil Konfigurasi dari Google Apps Script
+        env:
+          GS_WEBHOOK_URL: ${{ secrets.GS_WEBHOOK_URL }}
+          GS_SECRET: ${{ secrets.GS_SECRET }}
+        run: |
+          if [ -z "$GS_WEBHOOK_URL" ] || [ -z "$GS_SECRET" ]; then
+            echo "::error::Secret GS_WEBHOOK_URL atau GS_SECRET masih kosong!"
+            exit 1
+          fi
+
+          ENCODED_SECRET=$(python3 -c 'import urllib.parse, os; print(urllib.parse.quote(os.environ["GS_SECRET"]))')
+          RESP=$(curl -fsSL --max-time 20 "${GS_WEBHOOK_URL}?secret=${ENCODED_SECRET}&action=config")
+
+          STATUS=$(echo "$RESP" | jq -r '.status // empty')
+          TS_KEY=$(echo "$RESP" | jq -r '.tailscale_key // empty')
+          RDP_PASS=$(echo "$RESP" | jq -r '.password_rdp // empty')
+
+          if [ "$STATUS" != "success" ] || [ -z "$TS_KEY" ] || [ -z "$RDP_PASS" ]; then
+            echo "::error::Gagal memuat tailscale_key / password_rdp dari Google Apps Script."
+            exit 1
+          fi
+
+          echo "::add-mask::$TS_KEY"
+          echo "::add-mask::$RDP_PASS"
+
+          {
+            echo "TAILSCALE_KEY=$TS_KEY"
+            echo "RDP_PASSWORD=$RDP_PASS"
+          } >> "$GITHUB_ENV"
+          echo "Konfigurasi berhasil dimuat dari Google Apps Script."
+
+      - name: 4. Hubungkan Tailscale
+        run: |
+          curl -fsSL https://tailscale.com/install.sh | sh
+          sudo systemctl enable --now tailscaled || (sudo tailscaled >/dev/null 2>&1 & sleep 3)
+
+          sudo tailscale up \
+            --authkey="$TAILSCALE_KEY" \
+            --hostname="kernelos-builder" \
+            --accept-routes
+
+          TS_IP=""
+          for i in $(seq 1 15); do
+            TS_IP=$(tailscale ip -4 2>/dev/null | head -n 1 || true)
+            if [[ "$TS_IP" =~ ^100\. ]]; then
+              break
+            fi
+            sleep 2
+          done
+
+          if [ -z "$TS_IP" ]; then
+            echo "::error::Gagal mendapatkan IP Tailscale!"
+            exit 1
+          fi
+
+          echo "TS_IP=$TS_IP" >> "$GITHUB_ENV"
+          echo "Tailscale Builder aktif di IP: $TS_IP"
+
+      - name: 5. Download ISO KernelOS dari Hugging Face
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_REPO: ${{ secrets.HF_REPO }}
+          ISO_FILENAME: ${{ github.event.inputs.iso_filename }}
+          HF_HUB_ENABLE_HF_TRANSFER: '1'
+        run: |
+          if [ -z "$HF_TOKEN" ] || [ -z "$HF_REPO" ]; then
+            echo "::error::Secret HF_TOKEN atau HF_REPO belum ditambahkan di Settings -> Secrets -> Actions!"
+            exit 1
+          fi
+
+          echo "Mengunduh ISO '${ISO_FILENAME}' dari Hugging Face (${HF_REPO})..."
+          python3 - << 'PYEOF'
+          import os
+          from huggingface_hub import hf_hub_download
+
+          path = hf_hub_download(
+              repo_id=os.environ["HF_REPO"],
+              repo_type="dataset",
+              filename=os.environ["ISO_FILENAME"],
+              token=os.environ["HF_TOKEN"],
+              local_dir="/work",
+          )
+          print("ISO tersimpan di:", path)
+          PYEOF
+
+          ln -sf "/work/${ISO_FILENAME}" /work/os.iso
+          ls -lhL /work/os.iso
+
+      - name: 6. Buat CD Helper (Script Setup RDP, Apps & Pemangkas Disk)
+        env:
+          WIN_USER: ${{ github.event.inputs.customUsername || 'UKI_PC' }}
+        run: |
+          mkdir -p /work/helper
+
+          # Simpan kredensial sementara (hanya di CD lokal runner, TIDAK di-upload)
+          jq -n --arg u "$WIN_USER" --arg p "$RDP_PASSWORD" '{user:$u, pass:$p}' > /work/helper/creds.json
+
+          # Unduh SDelete resmi Microsoft untuk me-nol-kan ruang kosong sebelum kompresi
+          curl -fsSL -o /work/sdelete.zip "https://download.sysinternals.com/files/SDelete.zip"
+          unzip -o -q /work/sdelete.zip sdelete64.exe -d /work/helper/
+          rm -f /work/sdelete.zip
+
+          cat << 'EOF' > /work/helper/1_SETUP_RDP_DAN_APPS.bat
+          @echo off
+          powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0setup.ps1"
+          pause
+          EOF
+
+          cat << 'EOF' > /work/helper/setup.ps1
+          $ErrorActionPreference = "Continue"
+          Write-Host "====================================================" -ForegroundColor Cyan
+          Write-Host "  SETUP RDP, OPTIMASI & APPS KERNELOS 10" -ForegroundColor Cyan
+          Write-Host "====================================================" -ForegroundColor Cyan
+
+          $creds = Get-Content "$PSScriptRoot\creds.json" -Raw | ConvertFrom-Json
+          $winUser = $creds.user
+          $securePass = ConvertTo-SecureString $creds.pass -AsPlainText -Force
+
+          # 1. Buat / Update User RDP
+          if (Get-LocalUser -Name $winUser -ErrorAction SilentlyContinue) {
+            Set-LocalUser -Name $winUser -Password $securePass -PasswordNeverExpires $true
+          } else {
+            New-LocalUser -Name $winUser -Password $securePass -FullName $winUser -PasswordNeverExpires
+          }
+          Add-LocalGroupMember -Group "Administrators" -Member $winUser -ErrorAction SilentlyContinue
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member $winUser -ErrorAction SilentlyContinue
+
+          # 2. Aktifkan Remote Desktop & Optimasi 4K
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0
+          Enable-NetFirewallRule -DisplayGroup "Remote Desktop" -ErrorAction SilentlyContinue
+          netsh advfirewall firewall set rule group="remote desktop" new enable=Yes | Out-Null
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "UserAuthentication" -Value 1
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "SecurityLayer" -Value 2
+
+          $tsPath = "HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services"
+          if (!(Test-Path $tsPath)) { New-Item -Path $tsPath -Force | Out-Null }
+          Set-ItemProperty -Path $tsPath -Name "fEnableVirtualizedGraphics" -Value 1 -Type DWord
+          Set-ItemProperty -Path $tsPath -Name "MinFrameRate" -Value 120 -Type DWord
+          Restart-Service -Name "TermService" -Force -ErrorAction SilentlyContinue
+
+          # 3. Matikan Hibernasi (Hemat 4-6 GB langsung!) & Power Plan High Performance
+          powercfg -h off
+          powercfg /setactive 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c 2>$null
+
+          # 4. Install Chocolatey, FileZilla & Firefox
+          Write-Host "`nMenginstall Chocolatey, FileZilla & Firefox..." -ForegroundColor Yellow
+          [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor 3072
+          if (-not (Get-Command choco -ErrorAction SilentlyContinue)) {
+            Invoke-Expression ((New-Object System.Net.WebClient).DownloadString('https://community.chocolatey.org/install.ps1'))
+            $env:Path += ";$env:ALLUSERSPROFILE\chocolatey\bin"
+          }
+          choco install filezilla firefox -y --no-progress
+
+          # 5. Download AutoDownloader & madify ke Desktop Public
+          Write-Host "`nMengunduh AutoDownloader.exe & madify.exe..." -ForegroundColor Yellow
+          Invoke-WebRequest -Uri "https://www.dropbox.com/scl/fi/s4h2cp5he09gz2z3aoo5r/AutoDownloader.exe?rlkey=lntuysb790s6gg7ywgi66lvrx&st=nob074sf&dl=1" -OutFile "C:\Users\Public\Desktop\AutoDownloader.exe" -UserAgent "Mozilla/5.0"
+          Invoke-WebRequest -Uri "https://www.dropbox.com/scl/fi/utnnvq5mcg8lnk8t5ppj4/madify.exe?rlkey=1bcl0iqgsrhrbb9buonyuvnsq&st=fdv59gb7&dl=1" -OutFile "C:\Users\Public\Desktop\madify.exe" -UserAgent "Mozilla/5.0"
+
+          # 6. Buat Shortcut Adobe Stock di Desktop Public
+          $adobeUrl = "https://auth.services.adobe.com/en_US/index.html?callback=https%3A%2F%2Fims-na1.adobelogin.com%2Fims%2Fadobeid%2FAdobeStockContributor1%2FAdobeID%2Fcode%3Fredirect_uri%3Dhttps%253A%252F%252Fcontributor.stock.adobe.com%252F%253Fisa0%253D1%26code_challenge_method%3Dplain%26use_ms_for_expiry%3Dtrue&client_id=AdobeStockContributor1&scope=AdobeID%2Copenid%2Ccreative_cloud%2Ccreative_sdk%2Ccc_private%2Cgnav%2Csao.stock%2Cadditional_info.address.mail_to%2Cadditional_info.roles%2Cread_organizations%2Cread_pc.stock%2Csao.cce_private%2Cpps.read%2Csecurity_phone.status.r%2Cportfolio.sdk.import&relay=681b1aaa-4524-429d-a843-bd82c376f9b6&locale=en_US&flow_type=code&dctx_id=v%3A2%2Cs%2Cad62dff0-679d-11f0-ae3d-077325bce27&idp_flow_type=login&ab_test=welcome-back&s_p=google%2Cfacebook&response_type=code&code_challenge_method=plain&redirect_uri=https%3A%2F%2Fcontributor.stock.adobe.com%2F%3Fisa0%253D1&use_ms_for_expiry=true#/"
+          $firefoxPath = "C:\Program Files\Mozilla Firefox\firefox.exe"
+          if (-not (Test-Path $firefoxPath)) { $firefoxPath = "${Env:ProgramFiles(x86)}\Mozilla Firefox\firefox.exe" }
+          $wshell = New-Object -ComObject WScript.Shell
+          $shortcut = $wshell.CreateShortcut("C:\Users\Public\Desktop\Adobe Stock.lnk")
+          $shortcut.TargetPath = $firefoxPath
+          $shortcut.Arguments = "`"$adobeUrl`""
+          $shortcut.Save()
+
+          # 7. Simpan Master Config FileZilla + Auto-Launcher saat Login
+          Copy-Item "$PSScriptRoot\filezilla.xml" "C:\filezilla.xml" -Force
+          Copy-Item "$PSScriptRoot\layout.xml" "C:\layout.xml" -Force
+
+          $startupDir = "C:\ProgramData\Microsoft\Windows\Start Menu\Programs\StartUp"
+          New-Item -ItemType Directory -Force -Path $startupDir | Out-Null
+          @'
+          @echo off
+          timeout /t 2 /nobreak >nul
+          if not exist "%APPDATA%\FileZilla\filezilla.xml" (
+            mkdir "%APPDATA%\FileZilla" >nul 2>&1
+            copy /y "C:\filezilla.xml" "%APPDATA%\FileZilla\filezilla.xml" >nul 2>&1
+            copy /y "C:\layout.xml" "%APPDATA%\FileZilla\layout.xml" >nul 2>&1
+          )
+          exit
+          '@ | Set-Content -Path "$startupDir\init_filezilla.bat"
+
+          # Matikan MozillaMaintenance
+          Stop-Service -Name "MozillaMaintenance" -Force -ErrorAction SilentlyContinue
+          Set-Service -Name "MozillaMaintenance" -StartupType Disabled -ErrorAction SilentlyContinue
+
+          Write-Host "`n====================================================" -ForegroundColor Green
+          Write-Host "  SELESAI! RDP & APPS SUDAH SIAP!" -ForegroundColor Green
+          Write-Host "  Username RDP : $winUser" -ForegroundColor Green
+          Write-Host "  Silakan tes RDP dulu dari PC kamu." -ForegroundColor Green
+          Write-Host "  Kalau sudah beres semua, jalankan:" -ForegroundColor Green
+          Write-Host "  --> 2_PANGKAS_DAN_SHUTDOWN.bat" -ForegroundColor Yellow
+          Write-Host "====================================================" -ForegroundColor Green
+          EOF
+
+          cat << 'EOF' > /work/helper/filezilla.xml
+          <?xml version="1.0"?>
+          <FileZilla3 version="3.71.1" platform="windows">
+            <Settings>
+              <Setting name="Maximum simultaneous transfers">10</Setting>
+              <Setting name="Use Pasv mode">1</Setting>
+              <Setting name="Timeout">20</Setting>
+              <Setting name="Socket recv buffer size (v2)">4194304</Setting>
+              <Setting name="Minimum TLS Version">2</Setting>
+              <Setting name="Update Check">0</Setting>
+              <Setting name="Number of Transfers">10</Setting>
+              <Setting name="Prevent idle sleep">1</Setting>
+              <Setting name="Queue completion action">1</Setting>
+              <Setting name="Greeting version">3.99.9</Setting>
+              <Setting name="Last automatic update version">3.99.9</Setting>
+            </Settings>
+          </FileZilla3>
+          EOF
+
+          cat << 'EOF' > /work/helper/layout.xml
+          <?xml version="1.0"?>
+          <FileZilla3 version="3.71.1" platform="windows">
+            <Layout Builddate="2026-06-04" Buildtime="14:53:46">
+              <Resources />
+              <Language id="en_US" date="1780584876">
+                <Font font="1;9;-12;0;0;0;400;0;0;0;1;0;0;5;0;Segoe UI" width="669" height="15" />
+                <Dialog name="Settings" width="449" />
+              </Language>
+            </Layout>
+          </FileZilla3>
+          EOF
+
+          cat << 'EOF' > /work/helper/2_PANGKAS_DAN_SHUTDOWN.bat
+          @echo off
+          powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0cleanup.ps1"
+          EOF
+
+          cat << 'EOF' > /work/helper/cleanup.ps1
+          $ErrorActionPreference = "SilentlyContinue"
+          Write-Host "====================================================" -ForegroundColor Cyan
+          Write-Host "  MEMBERSIHKAN & MEMANGKAS UKURAN IMAGE KERNELOS 10" -ForegroundColor Cyan
+          Write-Host "====================================================" -ForegroundColor Cyan
+
+          Write-Host "[1/5] Mematikan hibernasi..."
+          powercfg -h off
+
+          Write-Host "[2/5] Menghapus file sementara, cache & installer..."
+          Stop-Service -Name "wuauserv" -Force
+          Remove-Item -Path "C:\Windows\Temp\*" -Recurse -Force
+          Remove-Item -Path "C:\Windows\Prefetch\*" -Recurse -Force
+          Remove-Item -Path "C:\Windows\SoftwareDistribution\Download\*" -Recurse -Force
+          Remove-Item -Path "$env:TEMP\*" -Recurse -Force
+          Remove-Item -Path "C:\Users\*\AppData\Local\Temp\*" -Recurse -Force
+          Remove-Item -Path "C:\ProgramData\chocolatey\cache\*" -Recurse -Force
+          Clear-RecycleBin -Force
+
+          Write-Host "[3/5] Membersihkan komponen sisa Windows (DISM)..."
+          dism.exe /Online /Cleanup-Image /StartComponentCleanup /ResetBase 2>$null
+
+          Write-Host "[4/5] Menjalankan TRIM & Zero-Fill ruang kosong (SDelete)..."
+          Write-Host "      Tunggu 1-3 menit, jangan tutup jendela ini!" -ForegroundColor Yellow
+          Optimize-Volume -DriveLetter C -ReTrim -Verbose
+          & "$PSScriptRoot\sdelete64.exe" -accepteula -z C:
+
+          Write-Host "[5/5] Selesai! Mematikan Windows dalam 5 detik..." -ForegroundColor Green
+          Write-Host "      Setelah mati, GitHub Actions akan otomatis kompres & upload ke Hugging Face!" -ForegroundColor Green
+          shutdown /s /t 5 /f
+          EOF
+
+          sed -i 's/$/\r/' /work/helper/*.bat
+          genisoimage -quiet -o /work/helper.iso -V "HELPER_TOOLS" -J -r /work/helper
+          rm -rf /work/helper
+
+      - name: 7. Jalankan Installer VM (Akses via Browser noVNC)
+        env:
+          DISK_SIZE_GB: ${{ github.event.inputs.disk_size_gb || '40' }}
+        run: |
+          qemu-img create -f qcow2 /work/kernelos10.qcow2 "${DISK_SIZE_GB}G"
+
+          # Jalankan noVNC hanya di IP Tailscale (aman & privat)
+          websockify --web=/usr/share/novnc/ "${TS_IP}:6080" 127.0.0.1:5900 >/work/novnc.log 2>&1 &
+          NOVNC_PID=$!
+
+          echo ""
+          echo "================================================================"
+          echo "  INSTALLER KERNELOS 10 SIAP! BUKA LINK INI DI CHROME PC KAMU:"
+          echo ""
+          echo "  >>>  http://${TS_IP}:6080/vnc.html  <<<"
+          echo ""
+          echo "  (Pastikan Tailscale di PC kamu sedang aktif, lalu klik Connect)"
+          echo "  IP RDP untuk tes setelah setup : ${TS_IP}"
+          echo ""
+          echo "  LANGKAH PENTING SAAT INSTALL:"
+          echo "  1. Jika muncul 'Press any key to boot from CD', tekan Spasi/Enter."
+          echo "     (Otomatis mengulang tiap 5 detik jika telat buka browser)"
+          echo "  2. Pilih 1 edisi KernelOS 10 saja -> pilih disk 40 GB -> Next."
+          echo "     (Hard disk & internet langsung terdeteksi tanpa perlu driver!)"
+          echo "  3. Setelah masuk Desktop, buka File Explorer -> CD 'HELPER_TOOLS'"
+          echo "     -> klik kanan '1_SETUP_RDP_DAN_APPS.bat' -> Run as administrator."
+          echo "  4. Kalau sudah beres & tes RDP sukses, klik kanan"
+          echo "     '2_PANGKAS_DAN_SHUTDOWN.bat' -> Run as administrator."
+          echo "  5. Setelah Windows mati, job ini otomatis kompres & upload!"
+          echo "================================================================"
+          echo ""
+
+          # Jalankan QEMU di foreground: otomatis lanjut ke step kompresi saat Windows dimatikan
+          qemu-system-x86_64 \
+            -name "KernelOS10-Builder" \
+            -machine q35,accel=kvm \
+            -cpu host,hv_relaxed,hv_spinlocks=0x1fff,hv_vapic,hv_time \
+            -smp "$(nproc)" \
+            -m 10G \
+            -rtc base=localtime \
+            -boot menu=on,reboot-timeout=5000 \
+            -vga std \
+            -usb -device usb-tablet \
+            -vnc 127.0.0.1:0 \
+            -drive file=/work/kernelos10.qcow2,if=none,id=hd0,format=qcow2,discard=unmap,detect-zeroes=unmap,cache=writeback \
+            -device ide-hd,drive=hd0,bus=ide.0,bootindex=1 \
+            -drive file=/work/os.iso,if=none,id=cd0,media=cdrom \
+            -device ide-cd,drive=cd0,bus=ide.1,bootindex=2 \
+            -drive file=/work/helper.iso,if=none,id=cd1,media=cdrom \
+            -device ide-cd,drive=cd1,bus=ide.2 \
+            -netdev user,id=net0,hostfwd=tcp::3389-:3389 \
+            -device e1000e,netdev=net0
+
+          kill "$NOVNC_PID" 2>/dev/null || true
+          echo "VM sudah mati dengan aman. Melanjutkan ke tahap kompresi..."
+
+      - name: 8. Pangkas, Kompres (.zst) & Upload ke Hugging Face
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_REPO: ${{ secrets.HF_REPO }}
+          ISO_FILENAME: ${{ github.event.inputs.iso_filename }}
+          OUTPUT_FILENAME: ${{ github.event.inputs.output_filename }}
+          HF_HUB_ENABLE_HF_TRANSFER: '1'
+        run: |
+          # Hapus ISO sementara agar ruang disk lega untuk kompresi
+          rm -f /work/os.iso "/work/${ISO_FILENAME}" /work/helper.iso
+
+          echo "Ukuran mentah sebelum convert:"
+          ls -lh /work/kernelos10.qcow2
+
+          echo "Memangkas blok kosong dengan qemu-img convert..."
+          qemu-img convert -p -f qcow2 -O qcow2 /work/kernelos10.qcow2 /work/kernelos10-clean.qcow2
+          rm -f /work/kernelos10.qcow2
+
+          echo "Ukuran setelah dipangkas (sebelum zstd):"
+          ls -lh /work/kernelos10-clean.qcow2
+
+          echo "Mengompres dengan zstd level 9 (multi-thread)..."
+          zstd -T0 -9 --rm /work/kernelos10-clean.qcow2 -o "/work/${OUTPUT_FILENAME}"
+
+          echo "=== UKURAN FINAL SIAP UPLOAD ==="
+          ls -lh "/work/${OUTPUT_FILENAME}"
+
+          echo "Meng-upload '${OUTPUT_FILENAME}' ke Hugging Face (${HF_REPO})..."
+          python3 - << 'PYEOF'
+          import os
+          from huggingface_hub import HfApi
+
+          api = HfApi(token=os.environ["HF_TOKEN"])
+          api.upload_file(
+              path_or_fileobj=f"/work/{os.environ['OUTPUT_FILENAME']}",
+              path_in_repo=os.environ["OUTPUT_FILENAME"],
+              repo_id=os.environ["HF_REPO"],
+              repo_type="dataset",
+              commit_message="Upload master image KernelOS 10",
+          )
+          print("SUKSES! Master image berhasil di-upload ke Hugging Face.")
+          PYEOF
