@@ -46,7 +46,7 @@ jobs:
           sudo chmod 666 /dev/kvm
 
           sudo apt-get update -qq
-          sudo apt-get install -y -qq qemu-system-x86 zstd curl jq python3-pip
+          sudo apt-get install -y -qq qemu-system-x86 novnc websockify zstd curl jq python3-pip
 
           pip3 install --break-system-packages -q -U huggingface_hub hf_transfer 2>/dev/null \
             || pip3 install -q -U huggingface_hub hf_transfer
@@ -143,7 +143,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           # Jalankan VM KernelOS 10 di belakang layar (12 GB RAM, 4 vCPU, KVM)
-          # Port 3389 RDP di-forward langsung ke IP Tailscale Ubuntu
+          # Forward port:
+          # - 21118 : RustDesk Direct IP (utama untuk KernelOS 10)
+          # - 3389  : Microsoft RDP (jika didukung OS)
+          # - 6080  : noVNC browser cadangan di IP Tailscale
+          websockify --web=/usr/share/novnc/ "${TS_IP}:6080" 127.0.0.1:5900 >/work/novnc.log 2>&1 &
+          NOVNC_PID=$!
+
           qemu-system-x86_64 \
             -name "KernelOS10-RDP" \
             -machine q35,accel=kvm \
@@ -151,11 +157,12 @@ jobs:
             -smp "$(nproc)" \
             -m 12G \
             -rtc base=localtime \
-            -display none \
             -vga std \
+            -usb -device usb-tablet \
+            -vnc 127.0.0.1:0 \
             -drive file=/work/kernelos10.qcow2,if=none,id=hd0,format=qcow2,discard=unmap,cache=writeback \
             -device ide-hd,drive=hd0,bus=ide.0 \
-            -netdev user,id=net0,hostfwd=tcp::3389-:3389 \
+            -netdev user,id=net0,hostfwd=tcp::3389-:3389,hostfwd=tcp::21118-:21118 \
             -device e1000e,netdev=net0 &
           QEMU_PID=$!
 
@@ -168,10 +175,11 @@ jobs:
           fi
 
           echo "========================================================"
-          echo "KERNELOS 10 RDP AKTIF!"
-          echo "IP Tailscale : $TS_IP"
-          echo "Hostname     : kernelos10-rdp"
-          echo "Username     : $WIN_USER"
+          echo "KERNELOS 10 AKTIF!"
+          echo "IP Tailscale (RustDesk Direct IP) : $TS_IP"
+          echo "Cadangan Browser (noVNC)          : http://${TS_IP}:6080/vnc.html"
+          echo "Hostname                          : kernelos10-rdp"
+          echo "Username                          : $WIN_USER"
           echo "========================================================"
 
           echo "Mengirim IP Tailscale ke Google Apps Script..."
@@ -213,6 +221,7 @@ jobs:
             # Kalau kamu mematikan Windows di dalam VM, hentikan loop otomatis
             if ! kill -0 "$QEMU_PID" 2>/dev/null; then
               echo "Windows di dalam VM dimatikan oleh pengguna. Mengakhiri sesi..."
+              kill "$NOVNC_PID" 2>/dev/null || true
               break
             fi
 
@@ -221,7 +230,7 @@ jobs:
 
             if [ "$ELAPSED_MINS" -ge "$AUTO_RESTART_MINS" ]; then
               echo "Waktu 350 menit tercapai. Menghentikan VM..."
-              kill "$QEMU_PID" 2>/dev/null || true
+              kill "$QEMU_PID" "$NOVNC_PID" 2>/dev/null || true
               break
             fi
 
